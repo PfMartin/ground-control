@@ -19,6 +19,49 @@ npm test       # unit, UI, and example-backend integration tests
 npm run build  # type-check and create production build in dist/
 ```
 
+## Host the frontend with Docker Compose
+
+The GitHub Actions workflow tests the app on pushes to `main`, pull requests, and manual runs. It publishes `ghcr.io/pfmartin/ground-control` for **linux/amd64** and **linux/arm64** only when a new Git tag starting with `v` is pushed to GitHub. A tag such as `v1.0.0` publishes the matching image tag, `latest`, and `sha-<full-commit-sha>`. Branch pushes, pull requests, manual runs, and updates to existing tags do not publish an image.
+
+To publish a release, tag a commit containing the workflow and push the new tag:
+
+```sh
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+After the workflow has run, copy [`compose.yml`](./compose.yml) to your home server and run:
+
+```sh
+docker compose pull
+docker compose up -d
+```
+
+Open `http://HOMESERVER-IP:8080` from your browser. To update later, run the same two commands again. The Compose file defaults to the `latest` image, port `8080`, and all network interfaces. To change these, create a `.env` file next to `compose.yml`, for example:
+
+```dotenv
+# Bind only to localhost for a reverse proxy, and pin a published version.
+GROUND_CONTROL_BIND=127.0.0.1
+GROUND_CONTROL_PORT=8080
+GROUND_CONTROL_IMAGE=ghcr.io/pfmartin/ground-control:v1.0.0
+```
+
+You can also export these variables in the shell before running Compose.
+
+GitHub packages can initially be private. Make the package public in GitHub's package settings, or authenticate on the home server with `docker login ghcr.io` using a token with package-read access. The workflow uses `GITHUB_TOKEN` with package-write permission; no registry password needs to be added to the repository.
+
+The image serves **only the frontend**; it does not include or proxy an agent backend. Configure the backend URL in the app. That URL must be reachable **from the browser**, not just from the Docker container: `127.0.0.1` refers to the browser's own device, so the preconfigured local example normally needs to be replaced on a home server. Configure the backend's `ALLOWED_ORIGINS` with the exact frontend origin, including scheme and port. See [Connect to a real server](#connect-to-a-real-server) below for WebSocket and proxy requirements.
+
+The container serves plain HTTP without authentication. Use it only on a trusted network, or bind it to localhost and put it behind an authenticated HTTPS reverse proxy. The page and backend should use HTTPS/WSS in deployed setups; browsers block insecure HTTP backend requests from an HTTPS page. Switching the frontend's origin (for example, from HTTP to HTTPS) also gives it separate browser-local settings and history.
+
+To build and test the image locally instead of pulling it:
+
+```sh
+docker build -t ground-control:local .
+bash scripts/smoke-container.sh ground-control:local
+GROUND_CONTROL_IMAGE=ground-control:local docker compose up -d
+```
+
 ## Connect to a real server
 
 Add a named backend using its HTTP(S) base URL, e.g. `https://pi.example.com/`. Enter its shared bearer token when connecting. The app exchanges it for a short-lived single-use WebSocket ticket, then waits for `server_ready` before allowing prompts. Every connection or retry obtains a new ticket; there is no automatic reconnect or replay.

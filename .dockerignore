@@ -1,0 +1,10 @@
+.git
+.github
+.agents
+node_modules
+dist
+coverage
+*.tsbuildinfo
+.env
+.env.*
+.DS_Store

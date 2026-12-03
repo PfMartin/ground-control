@@ -1,0 +1,6 @@
+services:
+  ground-control:
+    image: ${GROUND_CONTROL_IMAGE:-ghcr.io/pfmartin/ground-control:latest}
+    restart: unless-stopped
+    ports:
+      - "${GROUND_CONTROL_BIND:-0.0.0.0}:${GROUND_CONTROL_PORT:-8080}:8080"
