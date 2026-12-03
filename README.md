@@ -48,9 +48,9 @@ GROUND_CONTROL_IMAGE=ghcr.io/pfmartin/ground-control:v1.0.0
 
 You can also export these variables in the shell before running Compose.
 
-GitHub packages can initially be private. Make the package public in GitHub's package settings, or authenticate on the home server with `docker login ghcr.io` using a token with package-read access. The workflow uses `GITHUB_TOKEN` with package-write permission; no registry password needs to be added to the repository.
+GitHub packages can initially be private. Make the packages public in GitHub's package settings, or authenticate on the home server with `docker login ghcr.io` using a token with access to the frontend and backend packages as needed. The frontend workflow uses `GITHUB_TOKEN` with package-write permission; no registry password needs to be added to the repository.
 
-The image serves **only the frontend**; it does not include or proxy an agent backend. Configure the backend URL in the app. That URL must be reachable **from the browser**, not just from the Docker container: `127.0.0.1` refers to the browser's own device, so the preconfigured local example normally needs to be replaced on a home server. Configure the backend's `ALLOWED_ORIGINS` with the exact frontend origin, including scheme and port. See [Connect to a real server](#connect-to-a-real-server) below for WebSocket and proxy requirements.
+The frontend image serves **only the frontend**; it does not include or proxy an agent backend. To run the real backend in the same Compose stack, see [Host the backend in the same stack](#host-the-backend-in-the-same-stack) below. Alternatively, connect to an existing backend as described in [Connect to a real server](#connect-to-a-real-server).
 
 The container serves plain HTTP without authentication. Use it only on a trusted network, or bind it to localhost and put it behind an authenticated HTTPS reverse proxy. The page and backend should use HTTPS/WSS in deployed setups; browsers block insecure HTTP backend requests from an HTTPS page. Switching the frontend's origin (for example, from HTTP to HTTPS) also gives it separate browser-local settings and history.
 
@@ -61,6 +61,45 @@ docker build -t ground-control:local .
 bash scripts/smoke-container.sh ground-control:local
 GROUND_CONTROL_IMAGE=ground-control:local docker compose up -d
 ```
+
+### Host the backend in the same stack
+
+The optional `backend` profile in `compose.yml` starts the real [`pi-base`](https://github.com/PfMartin/pi-base) server alongside the frontend. It uses `ghcr.io/pfmartin/pi-base:latest` by default; set `PI_SERVER_IMAGE` in the Compose `.env` file to pin a different image or tag. Copy both `compose.yml` and `.env.backend.example` to the server, then prepare the backend's separate configuration and data directories:
+
+```sh
+cp .env.backend.example .env.backend
+chmod 600 .env.backend
+mkdir -p backend-data/workspace backend-data/resources backend-data/pi-agent
+chmod 700 backend-data/pi-agent
+```
+
+Edit `.env.backend`: replace `AUTH_TOKEN=change-me` with a unique random token of at least 16 characters without whitespace (for example, generate one with `openssl rand -hex 32`); set `ALLOWED_ORIGINS` to the **exact browser page origin**, including scheme and port; and configure a Pi-supported provider, model and credentials. The example origin `http://127.0.0.1:8080` works only when the browser is on the server itself. For remote access, use your browser-facing HTTPS origin instead. Multiple origins may be comma-separated. Keep this file private; it is passed to the backend, not baked into the frontend image.
+
+On Linux, set `PI_UID` and `PI_GID` in the Compose `.env` file to the output of `id -u` and `id -g` for a non-root user, respectively, and create the directories above as that user. The backend runs with that UID/GID so it can write to the workspace and its dedicated credential directory. If these variables are not set, Compose uses UID/GID `10001`; make sure that user can write the mounted directories. Rootless Docker, user namespaces and Docker Desktop may require different ownership settings.
+
+```sh
+docker compose --profile backend pull
+docker compose --profile backend up -d
+docker compose --profile backend logs -f pi-server
+# On the home server, check the backend listener:
+curl -f http://127.0.0.1:8787/health
+```
+
+Use the profile on future `pull` and `up` commands to update both services. `backend-data/workspace` is the writable shared workspace, `backend-data/pi-agent` holds private persistent Pi credentials, and `backend-data/resources` is mounted read-only for explicitly approved resources. These directories and both `.env` files are ignored by Git. The image does not include optional skills; place approved resources in the resources directory and explicitly enable them in `.env.backend` if needed. Do not mount a personal Pi configuration directory into this shared service.
+
+For GitHub Copilot OAuth, set `PI_PROVIDER=github-copilot` and a model available to your account in `.env.backend`, then run Pi once with the same credential directory:
+
+```sh
+docker compose --profile backend run --rm --workdir /workspace \
+  -e PI_CODING_AGENT_DIR=/home/pi/.pi/agent \
+  --entrypoint /app/node_modules/.bin/pi pi-server
+```
+
+In Pi, run `/login`, choose GitHub Copilot, complete the device login, and exit. Restart the backend with `docker compose --profile backend up -d`. See the [pi-base documentation](https://github.com/PfMartin/pi-base) for other providers and configuration options.
+
+By default, the backend is published only on the home server's `127.0.0.1:8787` (configurable with `PI_SERVER_BIND` and `PI_SERVER_PORT`). For a browser on the server itself, add `http://127.0.0.1:8787/` as a backend in the app and enter the token from `.env.backend`. For remote browsers, put the backend behind a trusted HTTPS/WSS reverse proxy and use its **browser-reachable** URL in the app. The Compose service name `pi-server` is only resolvable inside the Docker network, and `127.0.0.1` in a browser refers to that browser's device, not the home server. The proxy must preserve the frontend `Origin` and forward WebSocket upgrades; avoid logging authorization headers or ticket query strings, and restrict unauthenticated health and metrics endpoints. See [Connect to a real server](#connect-to-a-real-server) for details.
+
+The backend gives anyone with the shared token access to Pi tools, the shared workspace and provider credentials. Use only with trusted users, restrict network access, and use an authenticated TLS proxy outside a private local environment. The Compose profile does not provide TLS or a proxy.
 
 ## Connect to a real server
 

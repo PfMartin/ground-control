@@ -4,3 +4,25 @@ services:
     restart: unless-stopped
     ports:
       - "${GROUND_CONTROL_BIND:-0.0.0.0}:${GROUND_CONTROL_PORT:-8080}:8080"
+
+  # Optional real Pi backend: enable with `docker compose --profile backend up -d`.
+  pi-server:
+    profiles: [backend]
+    image: ${PI_SERVER_IMAGE:-ghcr.io/pfmartin/pi-base:latest}
+    init: true
+    restart: unless-stopped
+    user: "${PI_UID:-10001}:${PI_GID:-10001}"
+    env_file: .env.backend
+    environment:
+      HOME: /tmp
+      HOST: 0.0.0.0
+      PORT: "8080"
+      PI_WORKSPACE_ROOT: /workspace
+      PI_RESOURCE_ROOT: /opt/pi-resources
+      PI_AGENT_DIR: /home/pi/.pi/agent
+    ports:
+      - "${PI_SERVER_BIND:-127.0.0.1}:${PI_SERVER_PORT:-8787}:8080"
+    volumes:
+      - ./backend-data/workspace:/workspace
+      - ./backend-data/resources:/opt/pi-resources:ro
+      - ./backend-data/pi-agent:/home/pi/.pi/agent
