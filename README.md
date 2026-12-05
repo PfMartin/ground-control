@@ -1,6 +1,6 @@
 # Ground Control
 
-A minimal browser chat client for the **pi-rpc-v1** WebSocket server described in [FRONTEND_INTEGRATION.md](./FRONTEND_INTEGRATION.md). It supports streamed Markdown, backend selection, local transcript history, tool status, and Pi extension dialogs.
+A minimal browser chat client for the Pi HTTP/SSE server described in [FRONTEND_INTEGRATION.md](./FRONTEND_INTEGRATION.md). It supports streamed Markdown, backend selection, local transcript history, tool status, and Pi extension dialogs.
 
 ## Run the local demonstration
 
@@ -52,7 +52,7 @@ GitHub packages can initially be private. Make the packages public in GitHub's p
 
 The frontend image serves **only the frontend**; it does not include or proxy an agent backend. To run the real backend in the same Compose stack, see [Host the backend in the same stack](#host-the-backend-in-the-same-stack) below. Alternatively, connect to an existing backend as described in [Connect to a real server](#connect-to-a-real-server).
 
-The container serves plain HTTP without authentication. Use it only on a trusted network, or bind it to localhost and put it behind an authenticated HTTPS reverse proxy. The page and backend should use HTTPS/WSS in deployed setups; browsers block insecure HTTP backend requests from an HTTPS page. Switching the frontend's origin (for example, from HTTP to HTTPS) also gives it separate browser-local settings and history.
+The container serves plain HTTP without authentication. Use it only on a trusted network, or bind it to localhost and put it behind an authenticated HTTPS reverse proxy. The page and backend should use HTTPS in deployed setups; browsers block insecure HTTP backend requests from an HTTPS page. Switching the frontend's origin (for example, from HTTP to HTTPS) also gives it separate browser-local settings and history.
 
 To build and test the image locally instead of pulling it:
 
@@ -97,24 +97,24 @@ docker compose --profile backend run --rm --workdir /workspace \
 
 In Pi, run `/login`, choose GitHub Copilot, complete the device login, and exit. Restart the backend with `docker compose --profile backend up -d`. See the [pi-base documentation](https://github.com/PfMartin/pi-base) for other providers and configuration options.
 
-By default, the backend is published only on the home server's `127.0.0.1:8787` (configurable with `PI_SERVER_BIND` and `PI_SERVER_PORT`). For a browser on the server itself, add `http://127.0.0.1:8787/` as a backend in the app and enter the token from `.env.backend`. For remote browsers, put the backend behind a trusted HTTPS/WSS reverse proxy and use its **browser-reachable** URL in the app. The Compose service name `pi-server` is only resolvable inside the Docker network, and `127.0.0.1` in a browser refers to that browser's device, not the home server. The proxy must preserve the frontend `Origin` and forward WebSocket upgrades; avoid logging authorization headers or ticket query strings, and restrict unauthenticated health and metrics endpoints. See [Connect to a real server](#connect-to-a-real-server) for details.
+By default, the backend is published only on the home server's `127.0.0.1:8787` (configurable with `PI_SERVER_BIND` and `PI_SERVER_PORT`). For a browser on the server itself, add `http://127.0.0.1:8787/` as a backend in the app and enter the token from `.env.backend`. For remote browsers, put the backend behind a trusted HTTPS reverse proxy and use its **browser-reachable** URL in the app. The Compose service name `pi-server` is only resolvable inside the Docker network, and `127.0.0.1` in a browser refers to that browser's device, not the home server. The proxy must preserve the frontend `Origin`, disable SSE response buffering and allow long-lived requests; avoid logging authorization headers or session IDs, and restrict unauthenticated health and metrics endpoints. See [Connect to a real server](#connect-to-a-real-server) for details.
 
 The backend gives anyone with the shared token access to Pi tools, the shared workspace and provider credentials. Use only with trusted users, restrict network access, and use an authenticated TLS proxy outside a private local environment. The Compose profile does not provide TLS or a proxy.
 
 ## Connect to a real server
 
-Add a named backend using its HTTP(S) base URL, e.g. `https://pi.example.com/`. Enter its shared bearer token when connecting. The app exchanges it for a short-lived single-use WebSocket ticket, then waits for `server_ready` before allowing prompts. Every connection or retry obtains a new ticket; there is no automatic reconnect or replay.
+Add a named backend using its HTTP(S) base URL, e.g. `https://pi.example.com/`. Enter its shared bearer token when connecting. The app opens an authenticated SSE stream with `POST /sessions`, then waits for `server_ready` before allowing prompts. Commands use authenticated `POST /sessions/{sessionId}/commands`. This requires the updated SSE version of pi-base; WebSocket-only backends are no longer supported. Update both frontend and backend images together. There is no automatic reconnect or replay.
 
-The server must allow the browser's **exact page origin**, including scheme and port, in `ALLOWED_ORIGINS`. Deployed configurations should use HTTPS and WSS via a trusted proxy. For a proxy prefix such as `https://example.com/pi/`, the app POSTs to `/pi/auth/ws-ticket` and upgrades `/pi/?ticket=...`; configure the proxy to rewrite those paths to the server's `/auth/ws-ticket` and `/`, preserve `Origin`, and forward WebSocket upgrades. Ticket issuance and upgrade must reach the same server instance, or use sticky routing. Prevent proxy logs or tracing from recording Authorization headers or ticket-bearing URLs. HTTP to non-loopback hosts requires explicit confirmation because it exposes the bearer token.
+The server must allow the browser's **exact page origin**, including scheme and port, in `ALLOWED_ORIGINS`. Use HTTPS via a trusted proxy. For a prefix such as `https://example.com/pi/`, the app uses `/pi/sessions` and `/pi/sessions/{id}/commands`; configure the proxy to strip `/pi`, preserve `Origin`, disable buffering, and permit long-lived streams. Both endpoints for a session must reach the same backend instance. Prevent proxy logs or tracing from recording Authorization headers or session IDs. HTTP to non-loopback hosts requires explicit confirmation because it exposes the bearer token.
 
-The default per-backend WebSocket message limit is 131,072 bytes. If the server's `MAX_MESSAGE_BYTES` differs, edit the backend to match. The whole UTF-8 JSON frame, not just prompt text, must fit; messages and dialog values also have the server's 131,072 UTF-16 code-unit limit.
+The default per-backend command body limit is 131,072 bytes. If the server's `MAX_MESSAGE_BYTES` differs, edit the backend to match. The whole UTF-8 JSON body, not just prompt text, must fit; messages and dialog values also have the server's 131,072 UTF-16 code-unit limit. The client limits a single incoming SSE event to 16 MiB.
 
 ## Sessions and interaction
 
 - Earth & Linen is the default light theme. Use the theme switch in the header to choose the original SSP dark theme; the choice is stored locally in your browser.
 - One connection owns one fresh in-memory Pi session. Disconnecting, switching backends, reloading, or a server timeout destroys it. Retained local transcripts are labeled historical; a new agent does not see them. Prompts are never replayed automatically.
 - Send with Enter and insert a newline with Shift+Enter. One prompt is allowed at a time; the UI waits for `agent_settled`, not merely a prompt response or `agent_end`. A timed-out command has an **unknown outcome** and is never automatically resent. Wait for a late response or disconnect to start a fresh session.
-- **Stop** requests `abort`; it does not imply immediate completion. **New session** asks Pi to reset and clears prior local history only after Pi confirms success; an extension can cancel that request. When disconnected, **Clear history** only removes the local historical transcript.
+- **Stop** requests `abort`; it does not imply immediate completion. Command requests are ordered, so Stop waits for any earlier command POST to be delivered. A stalled delivery times out after 30 seconds and closes the session without retrying. **New session** asks Pi to reset and clears prior local history only after Pi confirms success; an extension can cancel that request. When disconnected, **Clear history** only removes the local historical transcript.
 - Extension `select`, `confirm`, `input`, and `editor` dialogs can appear even before readiness. They require a deliberate user response or cancellation and may expire. Tool names and status are displayed transiently; arguments, results, thinking blocks, and provider metadata are not displayed or stored. Steering, follow-ups, attachments, model selection, and client-specified workspaces are not supported.
 
 ## Security and privacy
@@ -125,4 +125,4 @@ Endpoint settings and transcript text, including partial responses and provider 
 
 Raw HTML is not rendered in Markdown and unsafe link schemes are filtered. Markdown images can still request remote URLs and disclose network information to image hosts. The application does not display or persist tool arguments, tool results, or thinking data, although the backend sends such events to the browser.
 
-For exact message and extension dialog contracts, browser ticket requirements, and backend operational guidance, see [FRONTEND_INTEGRATION.md](./FRONTEND_INTEGRATION.md).
+For exact message and extension dialog contracts, authenticated SSE requirements, and backend operational guidance, see [FRONTEND_INTEGRATION.md](./FRONTEND_INTEGRATION.md).

@@ -1,11 +1,10 @@
 import { vi } from 'vitest'
-import type { ClientFrame } from './protocol'
-import type { TransportFactory, TransportHandlers } from './transport'
+import type { AgentTransport, TransportFactory, TransportHandlers } from './transport'
 
 export function fakeTransports() {
-  const connections: { url: string; token: string; maxBytes: number; handlers: TransportHandlers; close: ReturnType<typeof vi.fn>; send: ReturnType<typeof vi.fn<(frame: ClientFrame) => void>>; signal: AbortSignal }[] = []
+  const connections: { url: string; token: string; maxBytes: number; handlers: TransportHandlers; start: ReturnType<typeof vi.fn>; close: ReturnType<typeof vi.fn>; send: ReturnType<typeof vi.fn<AgentTransport['send']>>; signal: AbortSignal }[] = []
   const factory: TransportFactory = async (url, token, maxBytes, handlers, signal) => {
-    const connection = { url, token, maxBytes, handlers, signal, close: vi.fn(), send: vi.fn<(frame: ClientFrame) => void>() }
+    const connection = { url, token, maxBytes, handlers, signal, start: vi.fn(), close: vi.fn(), send: vi.fn<AgentTransport['send']>((_frame, onDispatch) => { onDispatch?.(); return Promise.resolve() }) }
     connections.push(connection)
     return connection
   }

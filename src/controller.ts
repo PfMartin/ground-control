@@ -1,11 +1,11 @@
 import { serializeClientFrame, type ClientFrame, type DialogReply, type Frame } from './protocol'
 import { browserStorage, DEFAULT_MAX_BYTES, LEGACY_STORAGE_KEY, loadData, newId, normalizeUrl, isInsecureRemote, STORAGE_KEY, STORAGE_WARNING, validMaxBytes } from './storage'
-import { openPiTransport, type AgentTransport, type TransportFactory } from './transport'
+import { DeliveryError, openPiTransport, type AgentTransport, type TransportFactory } from './transport'
 import type { Backend, ConnectionStatus, ExtensionDialog, Message, Snapshot, StoredData, ToolStatus } from './types'
 
 const COMMAND_TIMEOUT = 30_000
 type CommandType = 'prompt' | 'abort' | 'new_session'
-interface Pending { type: CommandType; timer: ReturnType<typeof setTimeout>; timedOut: boolean; messageId?: string; oldMessageIds?: Set<string> }
+interface Pending { type: CommandType; timer?: ReturnType<typeof setTimeout>; timedOut: boolean; dispatched: boolean; messageId?: string; oldMessageIds?: Set<string> }
 interface Prompt { id: string; messageId: string; responseReceived: boolean; sawSettlement: boolean }
 interface DialogEntry { dialog: ExtensionDialog; timer?: ReturnType<typeof setTimeout> }
 interface Connection {
@@ -111,20 +111,21 @@ export class ChatController {
   private endConnection(status: ConnectionStatus, notice: string | null) {
     const c = this.connection
     this.connection = null
-    const hadPending = !!c && c.pending.size > 0
+    const hadPending = !!c && [...c.pending.values()].some((item) => item.dispatched)
     if (c) {
       c.abortController.abort()
       try { c.transport?.close() } catch { /* Already closed. */ }
       for (const pending of c.pending.values()) clearTimeout(pending.timer)
       for (const item of c.dialogs.values()) if (item.timer) clearTimeout(item.timer)
-      const unknownIds = new Set([...c.pending.values()].flatMap((pending) => pending.type === 'prompt' && pending.messageId ? [pending.messageId] : []))
+      const pendingMessages = new Map([...c.pending.values()].flatMap((pending) => pending.type === 'prompt' && pending.messageId ? [[pending.messageId, pending] as const] : []))
       const unsettled = c.running || (!!c.prompt && c.prompt.responseReceived && !c.prompt.sawSettlement)
       const data = this.snapshot.data
       const activeRuns = { ...data.activeRuns }
       const activitySession = activeRuns[c.backendId] ?? c.sessionId
       delete activeRuns[c.backendId]
       const updated = (data.conversations[c.backendId] ?? []).map((item): Message => {
-        if (unknownIds.has(item.id)) return { ...item, status: 'unknown' }
+        const pending = pendingMessages.get(item.id)
+        if (pending) return pending.dispatched ? { ...item, status: 'unknown' } : { ...item, status: 'failed', error: 'Command was not sent.' }
         if ((item.sessionId === c.sessionId || item.id === c.assistant?.id) && item.status === 'pending') return { ...item, status: item.role === 'user' ? 'unknown' : 'interrupted' }
         return item
       })
@@ -196,14 +197,15 @@ export class ChatController {
     this.publish({ status: 'connecting', notice: 'Connecting to a fresh Pi session…', currentSessionId: c.sessionId })
     try {
       const transport = await this.transportFactory(backend.url, secret, backend.maxMessageBytes, {
-        onOpen: () => { if (this.connection === c) this.publish({ notice: 'Socket open; waiting for Pi readiness…' }) },
-        onError: () => { if (this.connection === c) this.endConnection('error', 'WebSocket connection failed. Check the endpoint, origin, and server logs.') },
-        onClose: (code) => { if (this.connection === c) this.endConnection('disconnected', `Connection closed (${code}). Reconnecting creates a fresh session.`) },
+        onOpen: () => { if (this.connection === c) this.publish({ notice: 'Event stream open; waiting for Pi readiness…' }) },
+        onError: () => { if (this.connection === c) this.endConnection('error', 'Event stream failed. Check the endpoint, origin, and server logs.') },
+        onClose: () => { if (this.connection === c) this.endConnection('disconnected', 'Event stream closed. Reconnecting creates a fresh session.') },
         onProtocolError: (message) => { if (this.connection === c) this.endConnection('error', `Protocol error: ${message}`) },
         onFrame: (frame) => { if (this.connection === c) this.handleFrame(c, frame) },
       }, c.abortController.signal)
       if (this.connection !== c) { transport.close(); return }
       c.transport = transport
+      transport.start()
     } catch (error) {
       if (this.connection === c) this.endConnection('error', error instanceof Error ? error.message : 'Connection failed.')
     }
@@ -211,13 +213,35 @@ export class ChatController {
   disconnect() { this.endConnection('disconnected', 'Disconnected. Reconnecting creates a fresh session.') }
 
   private addPending(c: Connection, id: string, type: CommandType, extra: Partial<Pending> = {}) {
-    const pending: Pending = { type, timedOut: false, ...extra, timer: setTimeout(() => {
-      if (this.connection !== c || c.pending.get(id) !== pending) return
-      pending.timedOut = true
-      if (pending.messageId) this.patchMessage(c, pending.messageId, { status: 'unknown' })
-      this.publish({ notice: `${type === 'new_session' ? 'Session reset' : type === 'abort' ? 'Stop request' : 'Prompt'} timed out; its outcome is unknown. Wait for a response or disconnect; do not resend.` })
-    }, COMMAND_TIMEOUT) }
-    c.pending.set(id, pending)
+    c.pending.set(id, { type, timedOut: false, dispatched: false, ...extra })
+  }
+  private deliveryFailed(c: Connection, id: string | null, error: unknown) {
+    if (this.connection !== c) return
+    const outcome = error instanceof DeliveryError ? error.outcome : 'unknown'
+    const pending = id ? c.pending.get(id) : undefined
+    if (pending && outcome !== 'unknown') {
+      clearTimeout(pending.timer)
+      c.pending.delete(id!)
+      if (pending.messageId) this.patchMessage(c, pending.messageId, { status: 'failed', error: outcome === 'not_sent' ? 'Command was not sent.' : 'The server rejected command delivery.' })
+      if (c.prompt?.id === id) { c.prompt = null; c.echo = null }
+    }
+    const message = id && !pending ? 'Connection failed after a command response. Reconnect to continue.' : outcome === 'unknown' ? 'Command delivery failed; its outcome may be unknown. Reconnect without replaying.' : 'Command delivery was rejected or not sent. Reconnect to continue.'
+    this.endConnection('error', message)
+  }
+  private deliverCommand(c: Connection, id: string, frame: ClientFrame) {
+    const dispatched = () => {
+      const pending = c.pending.get(id)
+      if (!pending) return
+      pending.dispatched = true
+      pending.timer = setTimeout(() => {
+        if (this.connection !== c || c.pending.get(id) !== pending) return
+        pending.timedOut = true
+        if (pending.messageId) this.patchMessage(c, pending.messageId, { status: 'unknown' })
+        this.publish({ notice: `${pending.type === 'new_session' ? 'Session reset' : pending.type === 'abort' ? 'Stop request' : 'Prompt'} timed out; its outcome is unknown. Wait for a response or disconnect; do not resend.` })
+      }, COMMAND_TIMEOUT)
+    }
+    try { void c.transport!.send(frame, dispatched).catch((error: unknown) => this.deliveryFailed(c, id, error)) }
+    catch (error) { this.deliveryFailed(c, id, error) }
   }
   send(content: string): boolean {
     const c = this.connection
@@ -232,10 +256,8 @@ export class ChatController {
     this.addPending(c, id, 'prompt', { messageId })
     this.append(c, { id: messageId, sessionId: c.sessionId, role: 'user', content, status: 'pending' })
     this.publish({ notice: null })
-    try { c.transport.send(frame); return true } catch {
-      this.endConnection('error', 'Could not send the prompt. Its outcome is unknown; reconnect without replaying.')
-      return false
-    }
+    this.deliverCommand(c, id, frame)
+    return this.connection === c
   }
   stop() {
     const c = this.connection
@@ -243,8 +265,8 @@ export class ChatController {
     const id = newId(); const frame: ClientFrame = { type: 'abort', id }
     try { serializeClientFrame(frame, this.snapshot.data.backends.find((item) => item.id === c.backendId)!.maxMessageBytes) } catch (error) { this.publish({ notice: error instanceof Error ? error.message : 'Invalid stop request.' }); return }
     this.addPending(c, id, 'abort')
-    try { c.transport.send(frame); c.runLabel = 'Stopping…'; this.publish({ notice: null }) }
-    catch { this.endConnection('error', 'Could not request stop; its outcome is unknown.') }
+    this.deliverCommand(c, id, frame)
+    if (this.connection === c) { c.runLabel = 'Stopping…'; this.publish({ notice: null }) }
   }
   newSession() {
     const c = this.connection
@@ -252,8 +274,8 @@ export class ChatController {
     const id = newId(); const frame: ClientFrame = { type: 'new_session', id }
     try { serializeClientFrame(frame, this.snapshot.data.backends.find((item) => item.id === c.backendId)!.maxMessageBytes) } catch (error) { this.publish({ notice: error instanceof Error ? error.message : 'Invalid session request.' }); return }
     this.addPending(c, id, 'new_session', { oldMessageIds: new Set((this.snapshot.data.conversations[c.backendId] ?? []).map((item) => item.id)) })
-    try { c.transport.send(frame); this.publish({ notice: 'Requesting a new session…' }) }
-    catch { this.endConnection('error', 'Could not request a new session; its outcome is unknown.') }
+    this.deliverCommand(c, id, frame)
+    if (this.connection === c) this.publish({ notice: 'Requesting a new session…' })
   }
 
   private response(c: Connection, frame: Frame) {
@@ -386,7 +408,7 @@ export class ChatController {
   }
   replyDialog(id: string, answer: { value: string } | { confirmed: boolean } | { cancelled: true }): boolean {
     const c = this.connection; const item = c?.dialogs.get(id)
-    if (!c?.transport || !item) return false
+    if (!c?.transport || !item || item.dialog.sending) return false
     const dialog = item.dialog
     if (dialog.deadline !== undefined && Date.now() >= dialog.deadline) { if (item.timer) clearTimeout(item.timer); c.dialogs.delete(id); c.resolvedDialogs.add(id); this.publish({ notice: 'The extension dialog expired.' }); return false }
     if (Object.keys(answer).length !== 1) return false
@@ -395,11 +417,27 @@ export class ChatController {
     if ('cancelled' in answer && answer.cancelled !== true) return false
     if (!('value' in answer) && !('confirmed' in answer) && !('cancelled' in answer)) return false
     const frame: DialogReply = { type: 'extension_ui_response', id, ...answer }
+    try { serializeClientFrame(frame, this.snapshot.data.backends.find((backend) => backend.id === c.backendId)!.maxMessageBytes) }
+    catch (error) { this.publish({ notice: error instanceof Error ? error.message : 'Could not send dialog response.' }); return false }
+    item.dialog = { ...dialog, sending: true }
+    this.publish()
     try {
-      serializeClientFrame(frame, this.snapshot.data.backends.find((backend) => backend.id === c.backendId)!.maxMessageBytes)
-      c.transport.send(frame)
-    } catch (error) { this.publish({ notice: error instanceof Error ? error.message : 'Could not send dialog response.' }); return false }
-    if (item.timer) clearTimeout(item.timer)
-    c.dialogs.delete(id); c.resolvedDialogs.add(id); this.publish(); return true
+      void c.transport.send(frame, () => {
+        if (this.connection !== c || c.dialogs.get(id) !== item) return false
+        if (dialog.deadline !== undefined && Date.now() >= dialog.deadline) {
+          if (item.timer) clearTimeout(item.timer)
+          c.dialogs.delete(id); c.resolvedDialogs.add(id); this.publish({ notice: 'The extension dialog expired.' })
+          return false
+        }
+        return true
+      }).then(() => {
+        if (this.connection !== c || c.dialogs.get(id) !== item) return
+        if (item.timer) clearTimeout(item.timer)
+        c.dialogs.delete(id); c.resolvedDialogs.add(id); this.publish()
+      }).catch((error: unknown) => {
+        if (this.connection === c && c.dialogs.get(id) === item) this.deliveryFailed(c, null, error)
+      })
+    } catch (error) { this.deliveryFailed(c, null, error); return false }
+    return true
   }
 }

@@ -64,6 +64,7 @@ function Dialog({ dialog, controller }: { dialog: ExtensionDialog; controller: C
   const ref = useRef<HTMLDivElement>(null)
   useEffect(() => () => { if (previousFocus.current?.isConnected) previousFocus.current.focus() }, [])
   const reply = (answer: { value: string } | { confirmed: boolean } | { cancelled: true }) => {
+    if (dialog.sending) return
     if (!controller.replyDialog(dialog.id, answer)) setError(controller.getSnapshot().notice ?? 'Could not send this response.')
   }
   const cancel = () => reply({ cancelled: true })
@@ -80,15 +81,16 @@ function Dialog({ dialog, controller }: { dialog: ExtensionDialog; controller: C
     <span className="eyebrow">EXTENSION REQUEST</span><h2 id="dialog-title">{dialog.title}</h2>
     {dialog.message && <p>{dialog.message}</p>}
     {dialog.deadline && <p className="dialog-timeout">This request expires automatically.</p>}
+    {dialog.sending && <p role="status">Sending response…</p>}
     {error && <p className="form-error" role="alert">{error}</p>}
-    {dialog.method === 'select' && <div className="dialog-options">{dialog.options?.map((option, index) => <button key={`${index}-${option}`} className="button" onClick={() => reply({ value: option })}>{option}</button>)}</div>}
-    {dialog.method === 'confirm' && <div className="dialog-options"><button className="button primary" onClick={() => reply({ confirmed: true })}>Yes</button><button className="button" onClick={() => reply({ confirmed: false })}>No</button></div>}
+    {dialog.method === 'select' && <div className="dialog-options">{dialog.options?.map((option, index) => <button key={`${index}-${option}`} className="button" disabled={dialog.sending} onClick={() => reply({ value: option })}>{option}</button>)}</div>}
+    {dialog.method === 'confirm' && <div className="dialog-options"><button className="button primary" disabled={dialog.sending} onClick={() => reply({ confirmed: true })}>Yes</button><button className="button" disabled={dialog.sending} onClick={() => reply({ confirmed: false })}>No</button></div>}
     {(dialog.method === 'input' || dialog.method === 'editor') && <form onSubmit={(event) => { event.preventDefault(); reply({ value }) }}>
       <label className="sr-only" htmlFor="dialog-value">Response</label>
-      {dialog.method === 'input' ? <input id="dialog-value" autoFocus placeholder={dialog.placeholder} value={value} onChange={(event) => setValue(event.target.value)} /> : <textarea id="dialog-value" autoFocus rows={7} placeholder={dialog.placeholder} value={value} onChange={(event) => setValue(event.target.value)} />}
-      <div className="dialog-options"><button className="button primary" type="submit">Submit</button></div>
+      {dialog.method === 'input' ? <input id="dialog-value" autoFocus disabled={dialog.sending} placeholder={dialog.placeholder} value={value} onChange={(event) => setValue(event.target.value)} /> : <textarea id="dialog-value" autoFocus disabled={dialog.sending} rows={7} placeholder={dialog.placeholder} value={value} onChange={(event) => setValue(event.target.value)} />}
+      <div className="dialog-options"><button className="button primary" type="submit" disabled={dialog.sending}>Submit</button></div>
     </form>}
-    <button className="button quiet dialog-cancel" autoFocus={dialog.method === 'select' || dialog.method === 'confirm'} onClick={cancel}>Cancel</button>
+    <button className="button quiet dialog-cancel" disabled={dialog.sending} autoFocus={dialog.method === 'select' || dialog.method === 'confirm'} onClick={cancel}>Cancel</button>
   </div></div>
 }
 
@@ -126,6 +128,7 @@ function Composer({ controller, disabled, generating, canStop }: { controller: C
 }
 
 export function App({ controller }: { controller: ChatController }) {
+  useEffect(() => () => controller.disconnect(), [controller])
   const { data, status, notice, storageWarning, currentSessionId, canSend, canReset, canStop, busy, runLabel, dialogs, tools } = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
   const [form, setForm] = useState<'new' | string | null>(null)
   const [connectingForm, setConnectingForm] = useState(false)

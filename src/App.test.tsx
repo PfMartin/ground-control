@@ -108,6 +108,21 @@ describe('chat UI', () => {
     expect(controller.getSnapshot().canSend).toBe(true)
     act(() => controller.disconnect())
   })
+  it('disables dialog actions until the HTTP reply is accepted', async () => {
+    const fake = fakeTransports(); const controller = new ChatController(localStorage, fake.factory)
+    await controller.connect('secret')
+    let complete!: () => void
+    fake.connections[0].send.mockImplementation(() => new Promise((resolve) => { complete = resolve }))
+    render(<App controller={controller} />)
+    act(() => fake.connections[0].handlers.onFrame({ type: 'extension_ui_request', id: 'dialog', method: 'confirm', title: 'Confirm?' }))
+    const dialog = screen.getByRole('dialog', { name: 'Confirm?' })
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Yes' }))
+    expect(within(dialog).getByRole('button', { name: 'Yes' })).toBeDisabled()
+    expect(within(dialog).getByRole('button', { name: 'No' })).toBeDisabled()
+    expect(within(dialog).getByRole('status')).toHaveTextContent('Sending response')
+    await act(async () => { complete(); await Promise.resolve() })
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
   it('manages backend endpoints, limits, and confirms destructive edits', async () => {
     const user = userEvent.setup(); vi.spyOn(window, 'confirm').mockReturnValue(true)
     const controller = new ChatController(localStorage, fakeTransports().factory)

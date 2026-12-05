@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ChatController } from './controller'
 import { LEGACY_STORAGE_KEY, STORAGE_KEY } from './storage'
 import { fakeTransports, readyFrame } from './test-helpers'
-import type { AgentTransport } from './transport'
+import { DeliveryError, type AgentTransport } from './transport'
 
 async function setup() {
   const fake = fakeTransports()
@@ -227,13 +227,14 @@ describe('Pi conversation controller', () => {
     expect(controller.replyDialog('editor', { value: 'text', cancelled: true } as { value: string })).toBe(false)
     expect(controller.replyDialog('editor', { cancelled: true })).toBe(true)
     expect(connection.send.mock.calls.at(-1)?.[0]).toEqual({ type: 'extension_ui_response', id: 'editor', cancelled: true })
+    await Promise.resolve()
     connection.handlers.onFrame({ type: 'extension_ui_request', id: 'editor', method: 'editor' })
     expect(controller.getSnapshot().dialogs).toHaveLength(0)
     controller.disconnect()
   })
-  it('cancels ticket requests and closes late transports after switching', async () => {
+  it('cancels session requests and closes late transports after switching', async () => {
     let resolve!: (value: AgentTransport) => void
-    const late = { send: vi.fn<AgentTransport['send']>(), close: vi.fn<AgentTransport['close']>() }
+    const late = { start: vi.fn<AgentTransport['start']>(), send: vi.fn<AgentTransport['send']>(), close: vi.fn<AgentTransport['close']>() }
     let signal: AbortSignal | undefined
     const controller = new ChatController(localStorage, async (_url, _token, _limit, _handlers, s) => { signal = s; return new Promise((done) => { resolve = done }) })
     const connecting = controller.connect('secret')
@@ -243,12 +244,12 @@ describe('Pi conversation controller', () => {
     expect(late.close).toHaveBeenCalledOnce()
     expect(controller.getSnapshot().status).toBe('disconnected')
   })
-  it.each([1000, 1001, 1003, 1009, 1011, 1013, 1006])('handles close code %i without replaying pending prompts', async (code) => {
+  it('handles stream closure without replaying pending prompts', async () => {
     const { controller, connection, fake } = await setup()
     connection.handlers.onFrame(readyFrame); controller.send('may have run')
     const backend = controller.getSnapshot().data.selectedBackendId!
-    connection.handlers.onClose(code)
-    expect(controller.getSnapshot().notice).toContain(String(code))
+    connection.handlers.onClose()
+    expect(controller.getSnapshot().notice).toContain('Event stream closed')
     expect(controller.getSnapshot().data.conversations[backend][0].status).toBe('unknown')
     await controller.connect()
     expect(fake.connections).toHaveLength(2)
@@ -282,7 +283,74 @@ describe('Pi conversation controller', () => {
     expect(controller.getSnapshot().canSend).toBe(false)
     expect(controller.getSnapshot().canReset).toBe(false)
     controller.replyDialog('editor', { cancelled: true })
+    expect(controller.getSnapshot().canSend).toBe(false)
+    await Promise.resolve()
     expect(controller.getSnapshot().canSend).toBe(true)
+    controller.disconnect()
+  })
+  it('distinguishes rejected, uncertain, and unsent prompt deliveries', async () => {
+    const { controller, connection } = await setup()
+    connection.handlers.onFrame(readyFrame)
+    connection.send.mockImplementation((_frame, dispatch) => { dispatch?.(); return Promise.reject(new DeliveryError('bad request', 'rejected')) })
+    controller.send('rejected')
+    await Promise.resolve(); await Promise.resolve()
+    const backend = controller.getSnapshot().data.selectedBackendId!
+    expect(controller.getSnapshot().data.conversations[backend][0].status).toBe('failed')
+    expect(controller.getSnapshot().status).toBe('error')
+    await controller.connect()
+    const next = connection.handlers // old callbacks are stale
+    next.onFrame(readyFrame)
+    controller.disconnect()
+  })
+  it('marks a dispatched prompt unknown on a network delivery failure', async () => {
+    const { controller, connection } = await setup()
+    connection.handlers.onFrame(readyFrame)
+    connection.send.mockImplementation((_frame, dispatch) => { dispatch?.(); return Promise.reject(new DeliveryError('network', 'unknown')) })
+    controller.send('may have run')
+    await Promise.resolve(); await Promise.resolve()
+    const backend = controller.getSnapshot().data.selectedBackendId!
+    expect(controller.getSnapshot().data.conversations[backend][0].status).toBe('unknown')
+    expect(controller.getSnapshot().notice).toContain('unknown')
+    expect(controller.getSnapshot().status).toBe('error')
+  })
+  it('keeps already correlated responses when a command POST subsequently fails', async () => {
+    const { controller, connection } = await setup()
+    connection.handlers.onFrame(readyFrame)
+    let fail!: (error: Error) => void
+    connection.send.mockImplementation((_frame, dispatch) => { dispatch?.(); return new Promise((_resolve, reject) => { fail = reject }) })
+    controller.send('accepted')
+    const id = promptId(connection)
+    connection.handlers.onFrame({ type: 'response', command: 'prompt', id, success: true, data: { disposition: 'handled' } })
+    fail(new DeliveryError('response lost', 'unknown'))
+    await Promise.resolve(); await Promise.resolve()
+    const backend = controller.getSnapshot().data.selectedBackendId!
+    expect(controller.getSnapshot().data.conversations[backend][0].status).toBe('complete')
+    expect(controller.getSnapshot().status).toBe('error')
+  })
+  it('does not time out a queued prompt before dispatch and marks it not sent on disconnect', async () => {
+    vi.useFakeTimers()
+    const { controller, connection } = await setup()
+    connection.handlers.onFrame(readyFrame)
+    connection.send.mockImplementation(() => new Promise(() => {}))
+    controller.send('queued')
+    const backend = controller.getSnapshot().data.selectedBackendId!
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(controller.getSnapshot().data.conversations[backend][0].status).toBe('pending')
+    controller.disconnect()
+    expect(controller.getSnapshot().data.conversations[backend][0]).toMatchObject({ status: 'failed', error: 'Command was not sent.' })
+  })
+  it('keeps dialog buttons disabled until delivery and ignores expired late completion', async () => {
+    vi.useFakeTimers()
+    const { controller, connection } = await setup()
+    let complete!: () => void
+    connection.send.mockImplementation(() => new Promise((resolve) => { complete = resolve }))
+    connection.handlers.onFrame({ type: 'extension_ui_request', id: 'dialog', method: 'confirm', timeout: 500 })
+    expect(controller.replyDialog('dialog', { confirmed: true })).toBe(true)
+    expect(controller.getSnapshot().dialogs[0].sending).toBe(true)
+    expect(controller.replyDialog('dialog', { cancelled: true })).toBe(false)
+    await vi.advanceTimersByTimeAsync(500)
+    complete(); await Promise.resolve()
+    expect(controller.getSnapshot().dialogs).toHaveLength(0)
     controller.disconnect()
   })
   it('warns on malformed or unavailable storage and requires explicit confirmation for remote HTTP', async () => {

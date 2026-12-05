@@ -39,6 +39,7 @@ export interface ExtensionDialog {
   placeholder?: string
   prefill?: string
   deadline?: number
+  sending?: boolean
 }
 export interface ToolStatus { id: string; name: string; state: 'running' | 'complete' | 'failed' }
 
